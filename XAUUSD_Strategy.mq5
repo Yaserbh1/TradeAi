@@ -44,7 +44,7 @@ double CalculateLotSize(const double equity, const double risk, const double sl_
    return equity * risk / 100 / -loss;
 }
 
-double ValidateLotSize(double volume, const double equity, const double maxRisk = 2)
+double ValidateLotSize(double volume, const double equity, const double maxRisk = 10)
 {
    if(volume <= 0) return 0;
    volume = MathMin(volume, CalculateLotSize(equity, maxRisk, MathAbs(tradeEntry - tradeStop) / _Point));
@@ -247,11 +247,32 @@ void CloseTrade_AtSL(const double net) { Print("TradeAi stop loss. Net deal P&L:
 
 int OnInit()
 {
-   if(InpRiskPercent <= 0 || InpRiskPercent > 2 || InpATRPeriod < 2 ||
-      InpStopATRBuffer < 0 || InpMinStopATR <= 0 || InpMaxStopATR < InpMinStopATR ||
-      InpRewardRisk < 1 || InpBreakEvenAtR <= 0 || InpBreakEvenLockR < 0 ||
-      InpBreakEvenLockR >= InpBreakEvenAtR || InpTrailStartR < InpBreakEvenAtR || InpTrailATR <= 0)
+   string invalid = "";
+   if(InpRiskPercent <= 0 || InpRiskPercent > 10)
+      invalid = "InpRiskPercent must be > 0 and <= 10.0; received " + DoubleToString(InpRiskPercent, 2);
+   else if(InpATRPeriod < 2)
+      invalid = "InpATRPeriod must be >= 2; received " + IntegerToString(InpATRPeriod);
+   else if(InpStopATRBuffer < 0)
+      invalid = "InpStopATRBuffer must be >= 0; received " + DoubleToString(InpStopATRBuffer, 2);
+   else if(InpMinStopATR <= 0)
+      invalid = "InpMinStopATR must be > 0; received " + DoubleToString(InpMinStopATR, 2);
+   else if(InpMaxStopATR < InpMinStopATR)
+      invalid = "InpMaxStopATR must be >= InpMinStopATR";
+   else if(InpRewardRisk < 1)
+      invalid = "InpRewardRisk must be >= 1.0; received " + DoubleToString(InpRewardRisk, 2);
+   else if(InpBreakEvenAtR <= 0)
+      invalid = "InpBreakEvenAtR must be > 0; received " + DoubleToString(InpBreakEvenAtR, 2);
+   else if(InpBreakEvenLockR < 0 || InpBreakEvenLockR >= InpBreakEvenAtR)
+      invalid = "InpBreakEvenLockR must be >= 0 and < InpBreakEvenAtR";
+   else if(InpTrailStartR < InpBreakEvenAtR)
+      invalid = "InpTrailStartR must be >= InpBreakEvenAtR";
+   else if(InpTrailATR <= 0)
+      invalid = "InpTrailATR must be > 0; received " + DoubleToString(InpTrailATR, 2);
+   if(invalid != "")
+   {
+      Print("TradeAi INVALID_INPUT | ", invalid);
       return INIT_PARAMETERS_INCORRECT;
+   }
    atrHandle = iATR(_Symbol, _Period, InpATRPeriod);
    if(atrHandle == INVALID_HANDLE) return INIT_FAILED;
    trade.SetExpertMagicNumber(InpMagic);
