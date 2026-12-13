@@ -147,6 +147,13 @@ void ProcessStructure(const int lookback)
       DetectFVGFill(bar, InpAnalysisAlerts && shift == 0 && processed != 0);
       if(shift == 0)
       {
+#ifdef TRADEAI_EXPERT
+         if(processed != 0 && (g_BullishBOS || g_BearishBOS))
+         {
+            signalConfidence = 0;
+            HandleSignal(bar, g_BullishBOS, rates[high].high, rates[low].low);
+         }
+#else
          const bool zonesReady = UpdateAnnualZones(bar);
          if(processed != 0 && zonesReady && GenerateLongSignal(bar))
             HandleSignal(bar, true, rates[high].high, rates[low].low);
@@ -163,6 +170,7 @@ void ProcessStructure(const int lookback)
                   " | discount=", inDiscount, " | equilibrium=", inEquilibrium,
                   " | nearby bullish OB=", NearbyBlock(g_BullishOB_History, bar.close, true),
                   " | nearby bearish OB=", NearbyBlock(g_BearishOB_History, bar.close, false));
+#endif
       }
       if(bar.close > rates[high].high) g_MarketTrend = 1;
       else if(bar.close < rates[low].low) g_MarketTrend = -1;

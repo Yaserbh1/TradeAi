@@ -97,11 +97,11 @@ void DisplayDashboard()
    const datetime today = iTime(_Symbol, PERIOD_D1, 0);
    const double rate = closedCount ? 100.0 * wins / closedCount : 0;
    Comment(StringFormat("TradeAi %s %s\nBalance %.2f | Equity %.2f | Free margin %.2f\n"
-                        "Max drawdown %.2f%% | Win rate %.1f%% | Risk %.2f%%\n"
+                        "Max drawdown %.2f%% | Win rate %.1f%% | Fixed lot %.2f\n"
                         "Today  %s\nSignal confidence %.0f%% | Spread %d points\n%s",
                         _Symbol, EnumToString(_Period), AccountInfoDouble(ACCOUNT_BALANCE),
                         AccountInfoDouble(ACCOUNT_EQUITY), AccountInfoDouble(ACCOUNT_MARGIN_FREE),
-                        maxDrawdown, rate, InpRiskPercent, PeriodSummary(today, TimeCurrent() + 1),
+                        maxDrawdown, rate, InpFixedLot, PeriodSummary(today, TimeCurrent() + 1),
                         signalConfidence, (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD),
                         active ? StringFormat("Open | Entry %.2f | P&L %.2f | SL %.2f | TP %.2f",
                         PositionGetDouble(POSITION_PRICE_OPEN), PositionGetDouble(POSITION_PROFIT),

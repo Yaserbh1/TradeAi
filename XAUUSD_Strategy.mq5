@@ -1,25 +1,26 @@
 #define TRADEAI_EXPERT
-#property version "1.20"
+#property version "2.10"
 #include "XAUUSD_SwingDetector.mq5"
 #include <Trade/Trade.mqh>
 
 input bool InpEnableOrders = true; // Tester and demo; live accounts stay blocked
-input double InpRiskPercent = 0.5;
-input int InpATRPeriod = 14;
-input double InpStopATRBuffer = 0.35; // Beyond the signal structure
-input double InpMinStopATR = 1.50; // Keep SL outside normal M5 noise
-input double InpMaxStopATR = 3.00; // Skip setups with excessive structural risk
-input double InpRewardRisk = 2.50;
-input double InpBreakEvenAtR = 1.50;
-input double InpBreakEvenLockR = 0.10;
-input double InpTrailStartR = 1.80;
-input double InpTrailATR = 1.50;
+input double InpFixedLot = 0.01;
+input double InpMaxLossUSD = 10.0; // Initial approximate dollar stop loss
+input double InpTakeProfitUSD = 20.0; // Initial approximate fixed dollar target
+input double InpProtectAtProfitUSD = 5.0; // Set SL after floating profit reaches this amount
+input double InpLockedProfitUSD = 1.0; // Approximate profit retained by the protective SL
+input int InpBOSATRPeriod = 14;
+input double InpBOSBreakBufferATR = 0.10;
+input double InpBOSMinBodyATR = 0.60;
+input double InpBOSMinBodyRatio = 0.60;
+input double InpBOSRetestATR = 0.20;
+input int InpBOSRetestBars = 6;
 input ulong InpMagic = 123456;
 CTrade trade;
-double tradeEntry, tradeStop;
-datetime lastManagedBar;
-int atrHandle = INVALID_HANDLE;
-ENUM_ORDER_TYPE tradeSide;
+int bosATRHandle = INVALID_HANDLE;
+bool pendingBOS = false, pendingBullish = false;
+double pendingBOSLevel = 0;
+datetime pendingBOSTime = 0;
 int closedCount, wins, losses, lossStreak, maxLossStreak;
 double grossWin, grossLoss, maxDrawdown, peakEquity, largestWin, largestLoss;
 datetime pauseUntil, started, previousReview;
@@ -36,45 +37,6 @@ double RoundVolume(const double volume)
    return rounded >= minimum ? rounded : 0;
 }
 
-double CalculateLotSize(const double equity, const double risk, const double sl_pips)
-{
-   double loss;
-   if(sl_pips <= 0 || !OrderCalcProfit(tradeSide, _Symbol, 1, tradeEntry, tradeStop, loss) ||
-      loss >= 0) return 0;
-   return equity * risk / 100 / -loss;
-}
-
-double ValidateLotSize(double volume, const double equity, const double maxRisk = 10)
-{
-   if(volume <= 0) return 0;
-   volume = MathMin(volume, CalculateLotSize(equity, maxRisk, MathAbs(tradeEntry - tradeStop) / _Point));
-   if(lossStreak >= 2) volume *= 0.5;
-   const double rate = closedCount ? 100.0 * wins / closedCount : 0;
-   volume = RoundVolume(volume * (closedCount == 0 || rate >= 70 ? 1 : rate >= 50 ? 0.75 : 0.5));
-   double margin;
-   if(volume <= 0 || !OrderCalcMargin(tradeSide, _Symbol, volume, tradeEntry, margin)) return 0;
-   const double budget = AccountInfoDouble(ACCOUNT_MARGIN_FREE) * 0.5;
-   return margin > budget ? RoundVolume(volume * budget / margin) : volume;
-}
-
-bool PlaceLongEntry(const double volume, const double stop, const double target)
-{
-   return trade.Buy(volume, _Symbol, tradeEntry, stop, target, "TradeAi LONG");
-}
-
-bool PlaceShortEntry(const double volume, const double stop, const double target)
-{
-   return trade.Sell(volume, _Symbol, tradeEntry, stop, target, "TradeAi SHORT");
-}
-
-double CurrentATR()
-{
-   double value[1];
-   if(atrHandle == INVALID_HANDLE || CopyBuffer(atrHandle, 0, 1, 1, value) != 1)
-      return 0;
-   return value[0];
-}
-
 bool OrdersEnabled()
 {
    if(!InpEnableOrders) return false;
@@ -82,77 +44,60 @@ bool OrdersEnabled()
    return AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO;
 }
 
+bool OwnPosition()
+{
+   return PositionSelect(_Symbol) && (ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic;
+}
+
 void LogEntryBlock(const string reason)
 {
    Print("TradeAi BLOCKED | ", reason);
 }
 
-void HandleSignal(const MqlRates &bar, const bool bullish,
-                  const double previousHigh, const double previousLow)
+double EntryATR()
+{
+   double value[1];
+   if(bosATRHandle == INVALID_HANDLE || CopyBuffer(bosATRHandle, 0, 1, 1, value) != 1)
+      return 0;
+   return value[0];
+}
+
+void ExecuteBOSPosition(const MqlRates &bar, const bool bullish)
 {
    ++entrySignals;
    const string side = bullish ? "LONG" : "SHORT";
-   const string label = side + (signalConfidence > 0 ?
-                                " " + DoubleToString(signalConfidence, 1) + "%" : " BOS");
+   const string label = side + " BOS RETEST";
    PrintFormat("TradeAi SIGNAL | %s | %s | close=%.*f",
                label, TimeToString(bar.time), _Digits, bar.close);
    DrawStructureEvent(label, bar.time - PeriodSeconds(_Period), bar.close,
                       bar, bar.close, bullish ? clrBlue : clrRed, STYLE_SOLID);
    if(!MQLInfoInteger(MQL_TESTER)) { Alert(label); PlaySound(InpBOSSound); }
-   if(!OrdersEnabled()) { LogEntryBlock("orders disabled or demo checklist incomplete"); return; }
-   if(PositionSelect(_Symbol)) { LogEntryBlock("position already open on symbol"); return; }
-   if(TimeCurrent() < pauseUntil) { LogEntryBlock("loss streak pause"); return; }
-   MqlTick quote;
-   if(!SymbolInfoTick(_Symbol, quote) || quote.ask <= 0 || quote.bid <= 0)
-   { LogEntryBlock("valid quote unavailable"); return; }
-   tradeEntry = bullish ? quote.ask : quote.bid;
-   tradeSide = bullish ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
-   const double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   if(tick <= 0) { LogEntryBlock("invalid symbol tick size"); return; }
-   const double atr = CurrentATR();
-   if(atr <= 0) { LogEntryBlock("ATR unavailable"); return; }
-   const double distantStructure = bullish ? previousLow : previousHigh;
-   const bool structureUsable = distantStructure > 0 &&
-      (bullish ? tradeEntry - distantStructure : distantStructure - tradeEntry) <= atr * InpMaxStopATR;
-   const double anchor = structureUsable ?
-                         (bullish ? MathMin(distantStructure, bar.low) : MathMax(distantStructure, bar.high)) :
-                         (bullish ? bar.low : bar.high);
-   const double structuralStop = bullish ? anchor - atr * InpStopATRBuffer :
-                                           anchor + atr * InpStopATRBuffer;
-   const double minimumRisk = atr * InpMinStopATR;
-   tradeStop = bullish ? MathMin(structuralStop, tradeEntry - minimumRisk) :
-                         MathMax(structuralStop, tradeEntry + minimumRisk);
-   const double minimum = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
-   tradeStop = bullish ? MathMin(tradeStop, quote.bid - minimum - tick) :
-                         MathMax(tradeStop, quote.ask + minimum + tick);
-   tradeStop = NormalizeDouble((bullish ? MathFloor(tradeStop / tick) : MathCeil(tradeStop / tick)) * tick, _Digits);
-   const double risk = bullish ? tradeEntry - tradeStop : tradeStop - tradeEntry;
-   if(tradeStop <= 0 || risk <= 0) { LogEntryBlock("invalid stop loss"); return; }
-   if(risk > atr * InpMaxStopATR)
+   if(!OrdersEnabled()) { LogEntryBlock("orders disabled or account is not tester/demo"); return; }
+   if(OwnPosition())
    {
-      PrintFormat("TradeAi BLOCKED | structural stop too wide | risk=%.2f | ATR=%.2f", risk, atr);
-      return;
+      const bool currentBullish = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+      if(currentBullish == bullish)
+      {
+         Print("TradeAi HOLD | existing position already follows ", side, " BOS");
+         return;
+      }
+      const ulong ticket = (ulong)PositionGetInteger(POSITION_TICKET);
+      Print("TradeAi REVERSE | closing opposite ticket=", ticket);
+      if(!trade.PositionClose(ticket) || trade.ResultRetcode() != TRADE_RETCODE_DONE)
+      {
+         Print("TradeAi REVERSE_FAILED | retcode=", trade.ResultRetcode(), " | ",
+               trade.ResultRetcodeDescription());
+         return;
+      }
    }
-   double target = bullish ? MathMax(tradeEntry + risk * InpRewardRisk, quote.bid + minimum + tick) :
-                             MathMin(tradeEntry - risk * InpRewardRisk, quote.ask - minimum - tick);
-   target = NormalizeDouble((bullish ? MathCeil(target / tick) : MathFloor(target / tick)) * tick, _Digits);
-   if(target <= 0) { LogEntryBlock("invalid take profit"); return; }
-   const double equity = AccountInfoDouble(ACCOUNT_EQUITY);
-   double volume = ValidateLotSize(CalculateLotSize(equity, InpRiskPercent, risk / _Point), equity);
-   if(volume <= 0)
-   {
-      double oneLot = 0;
-      const bool estimated = OrderCalcProfit(tradeSide, _Symbol, 1, tradeEntry, tradeStop, oneLot);
-      PrintFormat("TradeAi BLOCKED | no eligible volume | equity=%.2f | risk budget=%.2f | minimum lot=%.4f | minimum-lot loss estimate=%.2f | estimate valid=%s | free margin=%.2f",
-                  equity, equity * InpRiskPercent / 100, SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN),
-                  MathAbs(oneLot) * SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN),
-                  estimated ? "yes" : "no", AccountInfoDouble(ACCOUNT_MARGIN_FREE));
-      return;
-   }
+   else if(PositionSelect(_Symbol))
+   { LogEntryBlock("another position on symbol is not owned by this EA"); return; }
+   const double volume = RoundVolume(InpFixedLot);
+   if(volume <= 0) { LogEntryBlock("fixed lot is below broker minimum or invalid"); return; }
    ++orderAttempts;
-   PrintFormat("TradeAi ORDER_ATTEMPT | %s | lots=%.4f | quote=%.*f | SL=%.*f | TP=%.*f",
-               side, volume, _Digits, tradeEntry, _Digits, tradeStop, _Digits, target);
-   const bool sent = bullish ? PlaceLongEntry(volume, tradeStop, target) : PlaceShortEntry(volume, tradeStop, target);
+   PrintFormat("TradeAi ORDER_ATTEMPT | %s BOS | lots=%.4f | no SL | no TP", side, volume);
+   const bool sent = bullish ? trade.Buy(volume, _Symbol, 0, 0, 0, "TradeAi LONG BOS") :
+                               trade.Sell(volume, _Symbol, 0, 0, 0, "TradeAi SHORT BOS");
    const uint code = trade.ResultRetcode();
    if(!sent || (code != TRADE_RETCODE_DONE && code != TRADE_RETCODE_DONE_PARTIAL))
       Print("TradeAi ORDER_RESULT | retcode=", code, " | ", trade.ResultRetcodeDescription());
@@ -161,19 +106,63 @@ void HandleSignal(const MqlRates &bar, const bool bullish,
       ++filledEntries;
       Print("TradeAi FILLED | deal=", trade.ResultDeal(), " | price=", trade.ResultPrice(),
             " | volume=", trade.ResultVolume());
-      ObjectCreate(0, "TradeAi_SL", OBJ_HLINE, 0, 0, tradeStop);
-      ObjectSetDouble(0, "TradeAi_SL", OBJPROP_PRICE, tradeStop);
-      ObjectSetInteger(0, "TradeAi_SL", OBJPROP_COLOR, clrRed);
-      ObjectSetInteger(0, "TradeAi_SL", OBJPROP_STYLE, STYLE_DASH);
-      ObjectCreate(0, "TradeAi_TP", OBJ_HLINE, 0, 0, target);
-      ObjectSetDouble(0, "TradeAi_TP", OBJPROP_PRICE, target);
-      ObjectSetInteger(0, "TradeAi_TP", OBJPROP_COLOR, clrGreen);
    }
 }
 
-bool OwnPosition()
+void HandleSignal(const MqlRates &bar, const bool bullish,
+                  const double previousHigh, const double previousLow)
 {
-   return PositionSelect(_Symbol) && (ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic;
+   const double atr = EntryATR();
+   const double level = bullish ? previousHigh : previousLow;
+   const double body = MathAbs(bar.close - bar.open);
+   const double range = bar.high - bar.low;
+   const double breakDistance = bullish ? bar.close - level : level - bar.close;
+   const string side = bullish ? "LONG" : "SHORT";
+   if(atr <= 0 || level <= 0 || range <= 0)
+   { Print("TradeAi BOS_FILTERED | ", side, " | ATR/level/range unavailable"); return; }
+   if(breakDistance < atr * InpBOSBreakBufferATR ||
+      body < atr * InpBOSMinBodyATR || body / range < InpBOSMinBodyRatio)
+   {
+      PrintFormat("TradeAi BOS_FILTERED | %s | breakATR=%.2f | bodyATR=%.2f | bodyRatio=%.2f",
+                  side, breakDistance / atr, body / atr, body / range);
+      return;
+   }
+   pendingBOS = true;
+   pendingBullish = bullish;
+   pendingBOSLevel = level;
+   pendingBOSTime = bar.time;
+   PrintFormat("TradeAi BOS_PENDING | %s | level=%.*f | expires after %d bars",
+               side, _Digits, level, InpBOSRetestBars);
+}
+
+void ProcessBOSRetest()
+{
+   if(!pendingBOS) return;
+   MqlRates bars[1];
+   if(CopyRates(_Symbol, _Period, 1, 1, bars) != 1 || bars[0].time <= pendingBOSTime)
+      return;
+   const int elapsed = iBarShift(_Symbol, _Period, pendingBOSTime, true) - 1;
+   if(elapsed > InpBOSRetestBars)
+   {
+      Print("TradeAi BOS_EXPIRED | no valid retest");
+      pendingBOS = false;
+      return;
+   }
+   const double atr = EntryATR();
+   if(atr <= 0) return;
+   const double tolerance = atr * InpBOSRetestATR;
+   const bool touched = pendingBullish ?
+      (bars[0].low >= pendingBOSLevel - tolerance && bars[0].low <= pendingBOSLevel + tolerance) :
+      (bars[0].high >= pendingBOSLevel - tolerance && bars[0].high <= pendingBOSLevel + tolerance);
+   const bool rejected = pendingBullish ?
+      (bars[0].close > pendingBOSLevel && bars[0].close > bars[0].open) :
+      (bars[0].close < pendingBOSLevel && bars[0].close < bars[0].open);
+   if(!touched || !rejected) return;
+   const bool bullish = pendingBullish;
+   pendingBOS = false;
+   PrintFormat("TradeAi BOS_RETEST_CONFIRMED | %s | level=%.*f | close=%.*f",
+               bullish ? "LONG" : "SHORT", _Digits, pendingBOSLevel, _Digits, bars[0].close);
+   ExecuteBOSPosition(bars[0], bullish);
 }
 
 void MonitorLongTrade()
@@ -193,50 +182,89 @@ void MonitorLongTrade()
    ObjectSetInteger(0, name, OBJPROP_COLOR, profit >= 0 ? clrGreen : clrRed);
 }
 
-void UpdateTrailingStop()
+void EnsureDollarExits()
 {
-   const datetime closedBar = iTime(_Symbol, _Period, 1);
-   if(closedBar == 0 || closedBar == lastManagedBar || !OrdersEnabled() || !OwnPosition())
+   if(!OwnPosition())
       return;
-   lastManagedBar = closedBar;
-   const double entry = PositionGetDouble(POSITION_PRICE_OPEN);
    const bool bullish = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
-   const double target = PositionGetDouble(POSITION_TP);
-   const double oldStop = PositionGetDouble(POSITION_SL);
+   const double entry = PositionGetDouble(POSITION_PRICE_OPEN);
+   const double volume = PositionGetDouble(POSITION_VOLUME);
    const double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   const double initialRisk = target > 0 ? MathAbs(target - entry) / InpRewardRisk : 0;
-   const double close = iClose(_Symbol, _Period, 1);
-   const double favorableR = initialRisk > 0 ? (bullish ? close - entry : entry - close) / initialRisk : 0;
-   if(tick <= 0 || initialRisk <= 0 || favorableR < InpBreakEvenAtR) return;
-   const double clearance = MathMax(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL),
-                                    SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL)) * _Point;
-   double rawStop = bullish ? entry + initialRisk * InpBreakEvenLockR :
-                              entry - initialRisk * InpBreakEvenLockR;
-   const double atr = CurrentATR();
-   if(favorableR >= InpTrailStartR && atr > 0)
-   {
-      const double chandelier = bullish ? close - atr * InpTrailATR : close + atr * InpTrailATR;
-      rawStop = bullish ? MathMax(rawStop, chandelier) : MathMin(rawStop, chandelier);
-   }
+   double profitPerPriceUnit = 0;
+   const ENUM_ORDER_TYPE side = bullish ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   const double sampleExit = bullish ? entry + 1.0 : entry - 1.0;
+   if(tick <= 0 || volume <= 0 ||
+      !OrderCalcProfit(side, _Symbol, volume, entry, sampleExit, profitPerPriceUnit) ||
+      profitPerPriceUnit <= 0)
+      return;
+   const double oldStop = PositionGetDouble(POSITION_SL);
+   const double oldTarget = PositionGetDouble(POSITION_TP);
+   if(oldStop > 0 && oldTarget > 0) return;
+   const double stopDistance = InpMaxLossUSD / profitPerPriceUnit;
+   const double targetDistance = InpTakeProfitUSD / profitPerPriceUnit;
+   double rawStop = bullish ? entry - stopDistance : entry + stopDistance;
    MqlTick quote;
    if(!SymbolInfoTick(_Symbol, quote)) return;
-   rawStop = bullish ? MathMin(rawStop, quote.bid - clearance - tick) :
-                       MathMax(rawStop, quote.ask + clearance + tick);
+   const double clearance = MathMax(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL),
+                                    SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL)) * _Point + tick;
+   rawStop = bullish ? MathMin(rawStop, quote.bid - clearance) :
+                       MathMax(rawStop, quote.ask + clearance);
    const double stop = NormalizeDouble((bullish ? MathFloor(rawStop / tick) :
                                                  MathCeil(rawStop / tick)) * tick, _Digits);
-   const double improvement = bullish ? stop - oldStop : oldStop - stop;
-   if(stop <= 0 || (oldStop > 0 && improvement + tick * 1e-6 < tick) ||
-      (target > 0 && (bullish ? stop >= target : stop <= target)))
+   double rawTarget = bullish ? entry + targetDistance : entry - targetDistance;
+   rawTarget = bullish ? MathMax(rawTarget, quote.ask + clearance) :
+                         MathMin(rawTarget, quote.bid - clearance);
+   const double target = NormalizeDouble((bullish ? MathCeil(rawTarget / tick) :
+                                                   MathFloor(rawTarget / tick)) * tick, _Digits);
+   const double requestedStop = oldStop > 0 ? oldStop : stop;
+   const double requestedTarget = oldTarget > 0 ? oldTarget : target;
+   const ulong ticket = (ulong)PositionGetInteger(POSITION_TICKET);
+   if(requestedStop > 0 && requestedTarget > 0 &&
+      trade.PositionModify(ticket, requestedStop, requestedTarget) &&
+      trade.ResultRetcode() == TRADE_RETCODE_DONE)
+      PrintFormat("TradeAi EXITS_SET | ticket=%I64u | max loss about=$%.2f | target about=$%.2f | SL=%.*f | TP=%.*f",
+                  ticket, InpMaxLossUSD, InpTakeProfitUSD, _Digits, requestedStop,
+                  _Digits, requestedTarget);
+   else
+      Print("TradeAi EXITS_REJECTED | ticket=", ticket, " | retcode=", trade.ResultRetcode(),
+            " | ", trade.ResultRetcodeDescription());
+}
+
+void ProtectDollarProfit()
+{
+   if(!OwnPosition() || PositionGetDouble(POSITION_PROFIT) < InpProtectAtProfitUSD)
+      return;
+   const bool bullish = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+   const double entry = PositionGetDouble(POSITION_PRICE_OPEN);
+   const double volume = PositionGetDouble(POSITION_VOLUME);
+   const double oldStop = PositionGetDouble(POSITION_SL);
+   const double target = PositionGetDouble(POSITION_TP);
+   const double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double profitPerPriceUnit = 0;
+   const ENUM_ORDER_TYPE side = bullish ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   const double sampleExit = bullish ? entry + 1.0 : entry - 1.0;
+   if(tick <= 0 || volume <= 0 ||
+      !OrderCalcProfit(side, _Symbol, volume, entry, sampleExit, profitPerPriceUnit) ||
+      profitPerPriceUnit <= 0)
+      return;
+   const double distance = InpLockedProfitUSD / profitPerPriceUnit;
+   const double rawStop = bullish ? entry + distance : entry - distance;
+   const double stop = NormalizeDouble((bullish ? MathCeil(rawStop / tick) :
+                                                 MathFloor(rawStop / tick)) * tick, _Digits);
+   if((oldStop > 0 && (bullish ? oldStop >= stop : oldStop <= stop)))
+      return;
+   MqlTick quote;
+   if(!SymbolInfoTick(_Symbol, quote)) return;
+   const double clearance = MathMax(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL),
+                                    SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL)) * _Point + tick;
+   if(bullish ? stop >= quote.bid - clearance : stop <= quote.ask + clearance)
       return;
    const ulong ticket = (ulong)PositionGetInteger(POSITION_TICKET);
    if(trade.PositionModify(ticket, stop, target) && trade.ResultRetcode() == TRADE_RETCODE_DONE)
-   {
-      ObjectSetDouble(0, "TradeAi_SL", OBJPROP_PRICE, stop);
-      PrintFormat("TradeAi TRAIL_UPDATED | ticket=%I64u | SL %.*f -> %.*f | TP=%.*f",
-                  ticket, _Digits, oldStop, _Digits, stop, _Digits, target);
-   }
+      PrintFormat("TradeAi PROFIT_PROTECTED | ticket=%I64u | trigger=$%.2f | locked about=$%.2f | SL=%.*f",
+                  ticket, InpProtectAtProfitUSD, InpLockedProfitUSD, _Digits, stop);
    else
-      Print("TradeAi TRAIL_REJECTED | ticket=", ticket, " | retcode=", trade.ResultRetcode(),
+      Print("TradeAi PROTECT_REJECTED | ticket=", ticket, " | retcode=", trade.ResultRetcode(),
             " | ", trade.ResultRetcodeDescription());
 }
 
@@ -247,34 +275,42 @@ void CloseTrade_AtSL(const double net) { Print("TradeAi stop loss. Net deal P&L:
 
 int OnInit()
 {
-   string invalid = "";
-   if(InpRiskPercent <= 0 || InpRiskPercent > 10)
-      invalid = "InpRiskPercent must be > 0 and <= 10.0; received " + DoubleToString(InpRiskPercent, 2);
-   else if(InpATRPeriod < 2)
-      invalid = "InpATRPeriod must be >= 2; received " + IntegerToString(InpATRPeriod);
-   else if(InpStopATRBuffer < 0)
-      invalid = "InpStopATRBuffer must be >= 0; received " + DoubleToString(InpStopATRBuffer, 2);
-   else if(InpMinStopATR <= 0)
-      invalid = "InpMinStopATR must be > 0; received " + DoubleToString(InpMinStopATR, 2);
-   else if(InpMaxStopATR < InpMinStopATR)
-      invalid = "InpMaxStopATR must be >= InpMinStopATR";
-   else if(InpRewardRisk < 1)
-      invalid = "InpRewardRisk must be >= 1.0; received " + DoubleToString(InpRewardRisk, 2);
-   else if(InpBreakEvenAtR <= 0)
-      invalid = "InpBreakEvenAtR must be > 0; received " + DoubleToString(InpBreakEvenAtR, 2);
-   else if(InpBreakEvenLockR < 0 || InpBreakEvenLockR >= InpBreakEvenAtR)
-      invalid = "InpBreakEvenLockR must be >= 0 and < InpBreakEvenAtR";
-   else if(InpTrailStartR < InpBreakEvenAtR)
-      invalid = "InpTrailStartR must be >= InpBreakEvenAtR";
-   else if(InpTrailATR <= 0)
-      invalid = "InpTrailATR must be > 0; received " + DoubleToString(InpTrailATR, 2);
-   if(invalid != "")
+   if(RoundVolume(InpFixedLot) <= 0)
    {
-      Print("TradeAi INVALID_INPUT | ", invalid);
+      Print("TradeAi INVALID_INPUT | InpFixedLot must match broker minimum/step; received ", InpFixedLot);
       return INIT_PARAMETERS_INCORRECT;
    }
-   atrHandle = iATR(_Symbol, _Period, InpATRPeriod);
-   if(atrHandle == INVALID_HANDLE) return INIT_FAILED;
+   if(InpMaxLossUSD <= 0)
+   {
+      Print("TradeAi INVALID_INPUT | InpMaxLossUSD must be greater than zero; received ",
+            InpMaxLossUSD);
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpTakeProfitUSD <= 0)
+   {
+      Print("TradeAi INVALID_INPUT | InpTakeProfitUSD must be greater than zero; received ",
+            InpTakeProfitUSD);
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpLockedProfitUSD <= 0 || InpProtectAtProfitUSD <= InpLockedProfitUSD)
+   {
+      Print("TradeAi INVALID_INPUT | require 0 < InpLockedProfitUSD < InpProtectAtProfitUSD; locked=",
+            InpLockedProfitUSD, " | trigger=", InpProtectAtProfitUSD);
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpBOSATRPeriod < 2 || InpBOSBreakBufferATR < 0 || InpBOSMinBodyATR <= 0 ||
+      InpBOSMinBodyRatio <= 0 || InpBOSMinBodyRatio > 1 || InpBOSRetestATR <= 0 ||
+      InpBOSRetestBars < 1)
+   {
+      Print("TradeAi INVALID_INPUT | invalid BOS confirmation settings");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   bosATRHandle = iATR(_Symbol, _Period, InpBOSATRPeriod);
+   if(bosATRHandle == INVALID_HANDLE)
+   {
+      Print("TradeAi INIT_FAILED | unable to create BOS ATR handle");
+      return INIT_FAILED;
+   }
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetDeviationInPoints(10);
    trade.SetTypeFillingBySymbol(_Symbol);
@@ -282,10 +318,12 @@ int OnInit()
    if(!MQLInfoInteger(MQL_TESTER) || MQLInfoInteger(MQL_VISUAL_MODE))
       ChartSetInteger(0, CHART_SHOW_GRID, false);
    Print("TradeAi START | tester=", MQLInfoInteger(MQL_TESTER), " | orders=", OrdersEnabled(),
-         " | strict confluence=", InpRequireConfluence, " | detailed chart=", InpShowAnalysis,
-         " | ATR period=", InpATRPeriod, " | SL ATR range=", InpMinStopATR,
-         "-", InpMaxStopATR, " | target R=", InpRewardRisk,
-         " | BE R=", InpBreakEvenAtR, " | trail R=", InpTrailStartR);
+         " | mode=BOS reversal | fixed lot=", RoundVolume(InpFixedLot),
+         " | max loss about=$", InpMaxLossUSD,
+         " | fixed target about=$", InpTakeProfitUSD,
+         " | protect trigger=$", InpProtectAtProfitUSD,
+         " | locked profit about=$", InpLockedProfitUSD,
+         " | BOS=close+displacement+retest");
    started = TimeCurrent();
    peakEquity = AccountInfoDouble(ACCOUNT_EQUITY);
    TrackTradingStats();
@@ -294,7 +332,7 @@ int OnInit()
 
 void OnDeinit(const int reason)
 {
-   if(atrHandle != INVALID_HANDLE) IndicatorRelease(atrHandle);
+   if(bosATRHandle != INVALID_HANDLE) IndicatorRelease(bosATRHandle);
 }
 
 void OnTick()
@@ -308,8 +346,10 @@ void OnTick()
       lastBar = currentBar;
       ++barsAnalyzed;
    }
+   ProcessBOSRetest();
    ProcessStructure(InpSwingLength);
-   UpdateTrailingStop();
+   EnsureDollarExits();
+   ProtectDollarProfit();
    const double equity = AccountInfoDouble(ACCOUNT_EQUITY);
    peakEquity = MathMax(peakEquity, equity);
    if(peakEquity > 0) maxDrawdown = MathMax(maxDrawdown, 100 * (peakEquity - equity) / peakEquity);
